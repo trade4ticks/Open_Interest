@@ -178,6 +178,7 @@ def owner_map() -> dict:
     families = [
         ("_level", "snapshot", level),
         ("_skew", "snapshot", C._skew(iv, strike)),
+        ("_skew_spread", "snapshot", C._skew_spread(iv)),
         ("_convexity", "snapshot", C._convexity(iv)),
         ("_risk_reversal", "snapshot", C._risk_reversal(iv)),
         ("_term", "snapshot", C._term(iv)),

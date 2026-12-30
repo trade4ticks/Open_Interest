@@ -88,8 +88,8 @@ from lib.earnings_store import days_to_earnings
 from lib.metrics_config import (
     BASELINE_SNAPSHOT, CONVEX_TRIPLES, DAYS_PER_YEAR, DELTA_COORD,
     DELTA_LABELS, DELTA_NODE,
-    MIN_LOG_STRIKE_GAP, RATIO_LONG_NODE, RET_WINDOWS, RR_NODES, RV_WINDOWS,
-    SKEW_PAIRS, SPOTVOL_WINDOWS, TENORS, TERM_PAIRS, TERM_SLOPE_DELTAS,
+    MIN_IV_DENOMINATOR, MIN_LOG_STRIKE_GAP, RATIO_LONG_NODE, RET_WINDOWS, RR_NODES, RV_WINDOWS,
+    SKEW_PAIRS, SKEW_SPREADS, SPOTVOL_WINDOWS, TENORS, TERM_PAIRS, TERM_SLOPE_DELTAS,
     TRADING_DAYS_PER_YEAR, VOV_WINDOW, WING_NODE,
 )
 
@@ -393,6 +393,25 @@ def _skew(iv: dict, strike: dict) -> dict:
                 if abs(dk) >= MIN_LOG_STRIKE_GAP:
                     val = _f(scale * (iv_b - iv_a) / dk)
             row[f"skew_{t}d_{a}_{b}"] = val
+    return row
+
+
+def _skew_spread(iv: dict) -> dict:
+    """Raw (iv_a - iv_b) and relative (iv_a / iv_b - 1) skew.
+
+    backfill_skew_metrics.py evaluates the same expressions in SQL over the
+    stored iv_* columns. Keep the two identical, operation for operation.
+    """
+    row = {}
+    for name, kind, t, a, b in SKEW_SPREADS:
+        iv_a, iv_b = iv.get((t, a)), iv.get((t, b))
+        val = None
+        if iv_a is not None and iv_b is not None:
+            if kind == "raw":
+                val = _f(iv_a - iv_b)
+            elif iv_b >= MIN_IV_DENOMINATOR:
+                val = _f(iv_a / iv_b - 1.0)
+        row[name] = val
     return row
 
 
@@ -808,6 +827,7 @@ def compute_metrics(conn, ticker: str, trade_date, snapshot: str,
     level, iv, strike, extrap = _level(snap)
     row.update(level)
     row.update(_skew(iv, strike))
+    row.update(_skew_spread(iv))
     row.update(_convexity(iv))
     row.update(_risk_reversal(iv))
     row.update(_term(iv))

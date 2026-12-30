@@ -216,6 +216,21 @@ def write_zscores(conn, rows: list) -> int:
 _Z_BASES = [c.name for c in Z_BASE_COLUMNS]
 
 
+def window_stats(series, window: int):
+    """(mean, sample stdev) of one trailing window, or None if it cannot be
+    scored against. `series` is the last `window` baseline rows, NULLs in."""
+    vals = [v for v in series if v is not None]
+    if len(vals) < max(Z_MIN_OBS[window], BASELINE_MIN_N):
+        return None
+    m = sum(vals) / len(vals)
+    var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
+    sd = var ** 0.5
+    # A zero-variance window makes every z either 0/0 or infinite. Constant
+    # series are real (a metric pinned at its floor), and NULL is the honest
+    # reading.
+    return (m, sd) if sd > 1e-12 else None
+
+
 def zscore_row(window_by_col: dict, value_by_col: dict,
                ticker, trade_date, snapshot) -> dict:
     """One z row: each value measured against a window that EXCLUDES it.
@@ -234,46 +249,48 @@ def zscore_row(window_by_col: dict, value_by_col: dict,
     """
     out = {"ticker": ticker, "trade_date": trade_date, "snapshot": snapshot}
     for w in Z_WINDOWS:
-        need = max(Z_MIN_OBS[w], BASELINE_MIN_N)
         for base in _Z_BASES:
-            series = window_by_col.get((base, w)) or []
-            vals = [v for v in series if v is not None]
             today = value_by_col.get(base)
-            z = None
-            if today is not None and len(vals) >= need:
-                m = sum(vals) / len(vals)
-                var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
-                sd = var ** 0.5
-                # A zero-variance window makes every z either 0/0 or infinite.
-                # Constant series are real (a metric pinned at its floor), and
-                # NULL is the honest reading.
-                if sd > 1e-12:
-                    z = (today - m) / sd
+            stats = (window_stats(window_by_col.get((base, w)) or [], w)
+                     if today is not None else None)
+            z = (today - stats[0]) / stats[1] if stats else None
             out[f"{base}_z_{w}"] = z
     return out
 
 
-def _load_metric_history(conn, ticker: str, upto) -> list:
-    """Every (trade_date, values) for this ticker at the BASELINE bucket.
+def _load_metric_history(conn, ticker: str, first, last) -> list:
+    """Baseline-bucket (trade_date, values), ascending, for scoring every date
+    in [first, last].
 
     Not the scored row's own bucket. A 10:15 reading is measured against the
     ticker's recent daily closes, which is the only baseline a 5-minute bucket
     can have — the intraday grid began 2026-08-24, so its own history is one or
     two observations, against which any value is its own maximum.
 
-    Loaded whole rather than per-date: a backfill over a year would otherwise
-    re-issue the same lookback once per date. It is also now loaded once per
-    TICKER rather than once per (ticker, snapshot), since one baseline series
-    serves every bucket of that ticker.
+    BOUNDED TO WHAT A WINDOW CAN REACH: the newest max(Z_WINDOWS) rows strictly
+    before `first`, plus the rows in [first, last) that later dates in a batch
+    look back on. A window is the last w ROWS before the scored date, with
+    NULLs counted in w, so the limit is on rows and never filters NULLs:
+    filtering would pull in older observations and change the score.
+
+    Loaded once per range rather than per date, and once per ticker rather than
+    per (ticker, snapshot): one baseline series serves every bucket.
     """
     cols = ", ".join(_Z_BASES)
+    head = (f"SELECT trade_date, {cols} FROM {METRICS_TABLE} "
+            f"WHERE ticker = %s AND snapshot = %s ")
+    key = (ticker, BASELINE_SNAPSHOT)
     with conn.cursor() as cur:
-        cur.execute(
-            f"SELECT trade_date, {cols} FROM {METRICS_TABLE} "
-            f"WHERE ticker = %s AND snapshot = %s AND trade_date <= %s "
-            f"ORDER BY trade_date",
-            (ticker, BASELINE_SNAPSHOT, _py(upto)))
-        return [(r[0], r[1:]) for r in cur.fetchall()]
+        cur.execute(head + "AND trade_date < %s "
+                    "ORDER BY trade_date DESC LIMIT %s",
+                    key + (_py(first), max(Z_WINDOWS)))
+        rows = cur.fetchall()[::-1]
+        if last > first:
+            cur.execute(head + "AND trade_date >= %s AND trade_date < %s "
+                        "ORDER BY trade_date",
+                        key + (_py(first), _py(last)))
+            rows += cur.fetchall()
+    return [(r[0], r[1:]) for r in rows]
 
 
 def _load_scored_values(conn, ticker: str, snapshot: str, dates: list) -> dict:
@@ -306,7 +323,7 @@ def zscore_rows(conn, ticker: str, snapshot: str, dates: list) -> list:
     """
     if not dates:
         return []
-    hist = _load_metric_history(conn, ticker, max(dates))
+    hist = _load_metric_history(conn, ticker, min(dates), max(dates))
     if not hist:
         return []
     values = _load_scored_values(conn, ticker, snapshot, dates)

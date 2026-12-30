@@ -59,6 +59,25 @@ RATIO_LONG_NODE = 25   # the fixed long leg of the 1x2 ratio
 SKEW_PAIRS = [("10p", "25p"), ("25p", "atm"), ("10p", "atm"),
               ("atm", "25c"), ("atm", "10c"), ("25p", "25c")]
 
+# Plain IV spreads between two nodes, beside the normalised slopes above.
+# (A, B): positive means A trades at the higher IV. 'atm' is the forward ATM.
+# Raw 25p/25c and 10p/10c are absent on purpose: they are exactly -rr_{t}d_25
+# and -rr_{t}d_10, z-scores included.
+SKEW_RAW_PAIRS = [("10p", "25p"), ("25p", "atm"), ("10p", "atm"),
+                  ("25c", "atm"), ("10c", "atm")]
+SKEW_REL_PAIRS = SKEW_RAW_PAIRS + [("25p", "25c"), ("10p", "10c")]
+
+# (column, 'raw' | 'rel', tenor, A, B). The one definition: the registry, the
+# live compute and backfill_skew_metrics.py all read it.
+SKEW_SPREADS = (
+    [(f"skew_raw_{_tenor_label(_t)}_{_a}_{_b}", "raw", _t, _a, _b)
+     for _t in TENORS for _a, _b in SKEW_RAW_PAIRS]
+    + [(f"skew_rel_{_tenor_label(_t)}_{_a}_{_b}", "rel", _t, _a, _b)
+       for _t in TENORS for _a, _b in SKEW_REL_PAIRS])
+
+# A reference IV below this is not a volatility; relative skew is NULL.
+MIN_IV_DENOMINATOR = 1e-12
+
 CONVEX_TRIPLES = [("10p", "25p", "atm"), ("atm", "25c", "10c"),
                   ("25p", "atm", "25c"), ("10p", "atm", "10c")]
 
@@ -207,6 +226,24 @@ for _t in TENORS:
                  f"sqrt(dte/365) * (iv_{_b} - iv_{_a}) / ln(K_{_b} / K_{_a}); "
                  f"NULL if either strike is missing or "
                  f"|ln(K_b/K_a)| < {MIN_LOG_STRIKE_GAP:g}",
+                 tenor=_t, wing=f"{_a}_{_b}"))
+
+# --- Raw and relative skew --------------------------------------------------
+for _name, _kind, _t, _a, _b in SKEW_SPREADS:
+    if _kind == "raw":
+        _add(Col(_name, "skew_raw", "DOUBLE PRECISION", "vol_decimal",
+                 f"Raw skew at {_t}d: {_a} IV minus {_b} IV. Positive means "
+                 f"{_a} is the more expensive. Not normalised by strike "
+                 f"distance or time; skew_{_t}d_* is the normalised slope.",
+                 f"iv_{_t}d_{_a} - iv_{_t}d_{_b}",
+                 tenor=_t, wing=f"{_a}_{_b}"))
+    else:
+        _add(Col(_name, "skew_rel", "DOUBLE PRECISION", "ratio",
+                 f"Relative skew at {_t}d: {_a} IV over {_b} IV, minus one. A "
+                 f"decimal ratio: 0.25 means {_a} IV is 25% above {_b} IV. "
+                 f"Scale-free, so it compares across vol levels.",
+                 f"iv_{_t}d_{_a} / iv_{_t}d_{_b} - 1; NULL if "
+                 f"iv_{_t}d_{_b} < {MIN_IV_DENOMINATOR:g}",
                  tenor=_t, wing=f"{_a}_{_b}"))
 
 # --- Convexity --------------------------------------------------------------

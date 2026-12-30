@@ -532,6 +532,11 @@ def main() -> int:
     if args.iterations < 1:
         ap.error("--iterations must be at least 1")
 
+    if new_metrics(True)[0][0] in BASE_NAMES:
+        print("The skew metrics are implemented; this pre-implementation "
+              "benchmark no longer applies. Run it from commit 5a76038.")
+        return 2
+
     now = datetime.now(ET)
     if (now.weekday() < 5 and dtime(9) <= now.time() <= dtime(16, 30)
             and not args.force):
